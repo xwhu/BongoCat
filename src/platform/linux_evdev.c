@@ -15,37 +15,6 @@
 #include <sys/inotify.h>
 #include <unistd.h>
 
-static uint32_t button_flag(const char *name) {
-    if (!name) return 0;
-    if (strcmp(name, "Left") == 0) return SDL_BUTTON_LMASK;
-    if (strcmp(name, "Middle") == 0) return SDL_BUTTON_MMASK;
-    if (strcmp(name, "Right") == 0) return SDL_BUTTON_RMASK;
-    if (strcmp(name, "Back") == 0) return SDL_BUTTON_X1MASK;
-    return strcmp(name, "Forward") == 0 ? SDL_BUTTON_X2MASK : 0;
-}
-
-static void push_event(LinuxEvdevState *state, BongoCatInputKind kind,
-    const char *name, float value) {
-    if (!name) return;
-    BongoCatInputEvent ev = {.kind = kind, .timestamp_ms = SDL_GetTicks(), .value = value};
-    snprintf(ev.name, sizeof(ev.name), "%s", name);
-    if (bongo_cat_input_push(state->platform->input, &ev)) {
-        SDL_Event wake = {.type = state->platform->wake_event_type};
-        SDL_PushEvent(&wake);
-    }
-}
-
-static void emit_mouse_button(LinuxEvdevState *state, const char *name, bool down) {
-    if (!name) return;
-    uint32_t flag = button_flag(name);
-    SDL_LockMutex(state->mutex);
-    if (down) state->buttons_mask |= flag;
-    else state->buttons_mask &= ~flag;
-    SDL_UnlockMutex(state->mutex);
-    push_event(state, down ? BONGO_CAT_INPUT_MOUSE_DOWN : BONGO_CAT_INPUT_MOUSE_UP,
-        name, down ? 1.0f : 0.0f);
-}
-
 static void move_cursor(LinuxEvdevState *state, double dx, double dy,
     bool absolute, double norm_x, double norm_y) {
     SDL_LockMutex(state->mutex);
@@ -68,45 +37,48 @@ static void move_cursor(LinuxEvdevState *state, double dx, double dy,
     }
 }
 
-static void handle_key_code(LinuxEvdevState *state, unsigned code, int32_t value) {
-    if (value == 2) return;
-    bool down = value != 0;
-    const char *btn = bongo_cat_linux_mouse_button_name(code);
-    if (btn) { emit_mouse_button(state, btn, down); return; }
-    char key_buf[16];
-    const char *key = bongo_cat_linux_key_name(code, key_buf);
-    if (key && bongo_cat_input_edge(state->key_down, code, down))
-        push_event(state, down ? BONGO_CAT_INPUT_KEY_DOWN : BONGO_CAT_INPUT_KEY_UP,
-            key, down ? 1.0f : 0.0f);
-}
-
-static void handle_device_event(LinuxEvdevState *state, EvdevDevice *dev,
+static bool handle_device_event(LinuxEvdevState *state, EvdevDevice *dev,
     const struct input_event *ev, uint64_t now_ms) {
+    if (ev->type == EV_SYN && ev->code == SYN_DROPPED) {
+        dev->sync_lost = true;
+        dev->rel_x = dev->rel_y = 0;
+        dev->abs_dirty = false;
+        dev->pad_frame = (BongoCatLinuxTouchpadFrame){0};
+        return true;
+    }
+    if (dev->sync_lost) {
+        if (ev->type != EV_SYN || ev->code != SYN_REPORT) return true;
+        if (!bongo_cat_linux_evdev_resync(state, dev, now_ms)) return false;
+        dev->sync_lost = false;
+        // Do not interpret the recovery boundary as a touch gesture.
+        if (dev->kind == EVDEV_TOUCHPAD) return true;
+    }
     if (dev->kind == EVDEV_TOUCHPAD) {
         if (ev->type == EV_KEY && ev->code < BONGO_CAT_INPUT_KEY_STATE_CAP)
-            handle_key_code(state, ev->code, ev->value);
+            bongo_cat_linux_evdev_key(state, dev, ev->code, ev->value, false);
         else if (ev->type == EV_KEY) bongo_cat_linux_touchpad_key(&dev->touchpad,
             ev->code, ev->value, now_ms, &dev->pad_frame);
         else if (ev->type == EV_ABS) bongo_cat_linux_touchpad_abs(&dev->touchpad,
             ev->code, ev->value);
         else if (ev->type == EV_SYN && ev->code == SYN_REPORT) {
             bongo_cat_linux_touchpad_syn(&dev->touchpad, &dev->pad_frame);
-            if (dev->pad_frame.button_down) emit_mouse_button(state, dev->pad_frame.button_down, true);
-            if (dev->pad_frame.button_up) emit_mouse_button(state, dev->pad_frame.button_up, false);
+            if (dev->pad_frame.button_down) bongo_cat_linux_evdev_button(state, dev, dev->pad_frame.button_down, true);
+            if (dev->pad_frame.button_up) bongo_cat_linux_evdev_button(state, dev, dev->pad_frame.button_up, false);
             if (dev->pad_frame.tap_button) {
-                if (state->tap_release_button)
-                    emit_mouse_button(state, state->tap_release_button, false);
-                emit_mouse_button(state, dev->pad_frame.tap_button, true);
+                state->tap_release_button = NULL;
+                bongo_cat_linux_evdev_update_buttons(state);
                 state->tap_release_button = dev->pad_frame.tap_button;
+                bongo_cat_linux_evdev_update_buttons(state);
                 state->tap_release_due_ms = now_ms + 65;
             }
             if (dev->pad_frame.dx != 0.0 || dev->pad_frame.dy != 0.0)
                 move_cursor(state, dev->pad_frame.dx, dev->pad_frame.dy, false, 0.0, 0.0);
+            dev->pad_click = dev->touchpad.active_button;
             dev->pad_frame = (BongoCatLinuxTouchpadFrame){0};
         }
-        return;
+        return true;
     }
-    if (ev->type == EV_KEY) handle_key_code(state, ev->code, ev->value);
+    if (ev->type == EV_KEY) bongo_cat_linux_evdev_key(state, dev, ev->code, ev->value, false);
     else if (ev->type == EV_REL && ev->code == REL_X) dev->rel_x += ev->value;
     else if (ev->type == EV_REL && ev->code == REL_Y) dev->rel_y += ev->value;
     else if (dev->kind == EVDEV_ABSOLUTE && ev->type == EV_ABS && ev->code == ABS_X) {
@@ -125,6 +97,7 @@ static void handle_device_event(LinuxEvdevState *state, EvdevDevice *dev,
             dev->abs_dirty = false;
         }
     }
+    return true;
 }
 
 static int SDLCALL evdev_thread(void *userdata) {
@@ -132,8 +105,8 @@ static int SDLCALL evdev_thread(void *userdata) {
     while (atomic_load(&state->running)) {
         uint64_t now = SDL_GetTicks();
         if (state->tap_release_button && now >= state->tap_release_due_ms) {
-            emit_mouse_button(state, state->tap_release_button, false);
             state->tap_release_button = NULL;
+            bongo_cat_linux_evdev_update_buttons(state);
         }
         struct pollfd fds[EVDEV_MAX_DEVICES + 2];
         nfds_t nfds = 0;
@@ -146,10 +119,10 @@ static int SDLCALL evdev_thread(void *userdata) {
         int timeout = state->tap_release_button ? (int)(state->tap_release_due_ms - now) : -1;
         if (poll(fds, nfds, timeout) <= 0) continue;
         if (fds[0].revents & POLLIN) break;
-        if (state->inotify_fd >= 0 && (fds[1].revents & POLLIN)) {
+        bool rescan = state->inotify_fd >= 0 && (fds[1].revents & POLLIN);
+        if (rescan) {
             char discard[256];
             while (read(state->inotify_fd, discard, sizeof(discard)) > 0) {}
-            bongo_cat_linux_evdev_scan(state->devices, &state->device_count, NULL);
         }
         now = SDL_GetTicks();
         for (size_t i = 0; i < state->device_count; ) {
@@ -157,18 +130,35 @@ static int SDLCALL evdev_thread(void *userdata) {
             if (rev & POLLIN) {
                 struct input_event events[32];
                 ssize_t n;
-                while ((n = read(state->devices[i].fd, events, sizeof(events))) > 0)
-                    for (size_t j = 0; j < (size_t)n / sizeof(events[0]); ++j)
-                        handle_device_event(state, &state->devices[i], &events[j], now);
-                if (n < 0 && errno != EAGAIN && errno != EINTR) rev |= POLLERR;
+                while ((n = read(state->devices[i].fd, events, sizeof(events))) > 0) {
+                    for (size_t j = 0; j < (size_t)n / sizeof(events[0]); ++j) {
+                        if (!handle_device_event(state, &state->devices[i], &events[j], now)) {
+                            rev |= POLLERR;
+                            break;
+                        }
+                    }
+                    if (rev & POLLERR) break;
+                }
+                if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) rev |= POLLERR;
             }
             if (rev & (POLLERR | POLLHUP | POLLNVAL)) {
+                bongo_cat_linux_evdev_release(state, &state->devices[i]);
                 close(state->devices[i].fd);
                 state->devices[i] = state->devices[--state->device_count];
+                fds[base + i] = fds[base + state->device_count];
+                rescan = true;
             } else ++i;
         }
+        if (rescan) bongo_cat_linux_evdev_scan(state->devices, &state->device_count, NULL);
     }
     return 0;
+}
+
+static bool SDLCALL keymap_event_watch(void *userdata, SDL_Event *event) {
+    if (event && event->type == SDL_EVENT_KEYMAP_CHANGED)
+        atomic_store_explicit(&((LinuxEvdevState *)userdata)->keymap_dirty,
+            true, memory_order_release);
+    return true;
 }
 
 LinuxEvdevState *bongo_cat_linux_evdev_start(BongoCatPlatform *platform,
@@ -188,6 +178,9 @@ LinuxEvdevState *bongo_cat_linux_evdev_start(BongoCatPlatform *platform,
         fcntl(state->wake_pipe[i], F_SETFL, O_NONBLOCK);
         fcntl(state->wake_pipe[i], F_SETFD, FD_CLOEXEC);
     }
+    state->inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (state->inotify_fd >= 0)
+        inotify_add_watch(state->inotify_fd, "/dev/input", IN_CREATE | IN_ATTRIB | IN_MOVED_TO);
     if (!bongo_cat_linux_evdev_scan(state->devices, &state->device_count, &denied)) {
         if (permission_denied) *permission_denied = denied;
         bongo_cat_error_set(error, BONGO_CAT_ERROR_PLATFORM, denied ?
@@ -196,9 +189,6 @@ LinuxEvdevState *bongo_cat_linux_evdev_start(BongoCatPlatform *platform,
         bongo_cat_linux_evdev_stop(state);
         return NULL;
     }
-    state->inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (state->inotify_fd >= 0)
-        inotify_add_watch(state->inotify_fd, "/dev/input", IN_CREATE | IN_ATTRIB);
     bongo_cat_linux_desktop_bounds(&state->bounds_x, &state->bounds_y,
         &state->bounds_w, &state->bounds_h);
     float gx = 0.0f, gy = 0.0f;
@@ -211,6 +201,9 @@ LinuxEvdevState *bongo_cat_linux_evdev_start(BongoCatPlatform *platform,
         gy < state->bounds_y + state->bounds_h;
     state->cursor_x = in_bounds ? gx : state->bounds_x + state->bounds_w * 0.5;
     state->cursor_y = in_bounds ? gy : state->bounds_y + state->bounds_h * 0.5;
+    atomic_init(&state->keymap_dirty, false);
+    state->keymap_watch_added = SDL_AddEventWatch(keymap_event_watch, state);
+    bongo_cat_linux_evdev_refresh_keymap(state);
     atomic_init(&state->running, true);
     state->thread = SDL_CreateThread(evdev_thread, "bongo-cat-evdev-input", state);
     if (!state->thread) {
@@ -223,6 +216,10 @@ LinuxEvdevState *bongo_cat_linux_evdev_start(BongoCatPlatform *platform,
 
 void bongo_cat_linux_evdev_stop(LinuxEvdevState *state) {
     if (!state) return;
+    if (state->keymap_watch_added) {
+        SDL_RemoveEventWatch(keymap_event_watch, state);
+        state->keymap_watch_added = false;
+    }
     atomic_store(&state->running, false);
     if (state->wake_pipe[1] >= 0 && write(state->wake_pipe[1], "", 1) < 0) {}
     if (state->thread) SDL_WaitThread(state->thread, NULL);
@@ -237,6 +234,9 @@ void bongo_cat_linux_evdev_stop(LinuxEvdevState *state) {
 bool bongo_cat_linux_evdev_global_mouse(LinuxEvdevState *state,
     SDL_Window *window, double *x, double *y, uint32_t *buttons) {
     if (!state) return false;
+    if (!state->keymap_watch_added ||
+        atomic_exchange_explicit(&state->keymap_dirty, false, memory_order_acquire))
+        bongo_cat_linux_evdev_refresh_keymap(state);
     int bx, by, bw, bh;
     bongo_cat_linux_desktop_bounds(&bx, &by, &bw, &bh);
     float gx = 0.0f, gy = 0.0f;

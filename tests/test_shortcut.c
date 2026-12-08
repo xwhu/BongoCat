@@ -51,4 +51,23 @@ void test_shortcut(void) {
     CHECK(!bongo_cat_shortcut_matches(&state, &gamepad, "South"));
     gamepad.value = 0.0f;
     CHECK(!bongo_cat_shortcut_matches(&state, &gamepad, "Gamepad:South"));
+
+    bongo_cat_shortcut_init(&state);
+    BongoCatInputEvent recovered_ctrl = key(BONGO_CAT_INPUT_KEY_DOWN, "ControlLeft");
+    recovered_ctrl.state_only = true;
+    CHECK(!bongo_cat_shortcut_update(&state, &recovered_ctrl));
+    BongoCatInputEvent recovered_key = key(BONGO_CAT_INPUT_KEY_DOWN, "KeyB");
+    recovered_key.state_only = true;
+    CHECK(!bongo_cat_shortcut_update(&state, &recovered_key));
+    CHECK(!bongo_cat_shortcut_matches(&state, &recovered_key, "Control+B"));
+    BongoCatInputEvent repeated = key(BONGO_CAT_INPUT_KEY_DOWN, "KeyB");
+    CHECK(!bongo_cat_shortcut_update(&state, &repeated));
+    BongoCatInputEvent recovered_up = key(BONGO_CAT_INPUT_KEY_UP, "KeyB");
+    recovered_up.state_only = true;
+    CHECK(!bongo_cat_shortcut_update(&state, &recovered_up));
+    CHECK(bongo_cat_shortcut_update(&state, &repeated));
+    CHECK(bongo_cat_shortcut_matches(&state, &repeated, "Control+B"));
+    recovered_ctrl.kind = BONGO_CAT_INPUT_KEY_UP;
+    CHECK(!bongo_cat_shortcut_update(&state, &recovered_ctrl));
+    CHECK(!bongo_cat_shortcut_matches(&state, &repeated, "Control+B"));
 }

@@ -31,7 +31,7 @@ bool bongo_cat_shortcut_update(BongoCatShortcutState *state, const BongoCatInput
     }
     if (strcmp(state->pressed, event->name) == 0) return false;
     snprintf(state->pressed, sizeof(state->pressed), "%s", event->name);
-    return true;
+    return !event->state_only;
 }
 
 static bool equal_ci(const char *left, const char *right) {
@@ -79,7 +79,7 @@ bool bongo_cat_shortcut_matches(const BongoCatShortcutState *state,
     if (event->kind == BONGO_CAT_INPUT_GAMEPAD_BUTTON)
         return event->value > 0.5f && strncmp(shortcut, "Gamepad:", 8) == 0 &&
             equal_ci(shortcut + 8, event->name);
-    if (event->kind != BONGO_CAT_INPUT_KEY_DOWN) return false;
+    if (event->kind != BONGO_CAT_INPUT_KEY_DOWN || event->state_only) return false;
     bool control = false, shift = false, alt = false, meta = false;
     const char *primary = NULL;
     size_t primary_length = 0;

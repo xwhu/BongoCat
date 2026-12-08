@@ -27,6 +27,7 @@ typedef struct BongoCatInputEvent {
     double x;
     double y;
     uint64_t sequence;
+    bool state_only; /* State reconciliation, not a shortcut activation. */
 } BongoCatInputEvent;
 
 typedef struct BongoCatAutoRelease {

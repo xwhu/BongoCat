@@ -164,7 +164,7 @@ else()
     message(FATAL_ERROR "Linux native build requires XInput2 and Xfixes development packages")
   endif()
   target_sources(bongo_cat_runtime PRIVATE src/platform/linux.c src/platform/linux_menu.c
-    src/platform/linux_x11.c src/platform/linux_evdev.c src/platform/linux_evdev_scan.c src/platform/linux_keys.c)
+    src/platform/linux_x11.c src/platform/linux_evdev.c src/platform/linux_evdev_scan.c src/platform/linux_evdev_state.c src/platform/linux_keys.c)
   target_link_libraries(bongo_cat_runtime PRIVATE X11::X11 X11::Xi X11::Xfixes m)
   target_link_libraries(bongo_cat_core PRIVATE m)
 endif()
